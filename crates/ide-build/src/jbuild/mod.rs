@@ -23,6 +23,7 @@
 mod classfile;
 mod incremental;
 mod javac;
+mod launches;
 mod model;
 mod old_jdk;
 
@@ -45,7 +46,7 @@ use ide_core::{CancellationToken, IdeError, IdeResult, Pos, Range, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn subdir(root: &Path, rel: &str) -> PathBuf {
@@ -72,12 +73,15 @@ fn maven_project_selection<'a>(projects: impl Iterator<Item = &'a ProjectModel>)
 pub struct JavaBuildService {
     pub servers: JavacPool,
     locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    launches: launches::Queue,
     /// The homes of the installed JDKs, for projects whose own JDK is too old to run the compiler.
     installed_jdks: Option<fn() -> Vec<PathBuf>>,
 }
 
 /// A source set that takes longer is logged with what it spent the time on.
 const SLOW_SET: Duration = Duration::from_secs(3);
+
+type ApiLogs<'a> = HashMap<&'a Path, OnceLock<Option<incremental::ApiLog>>>;
 
 impl JavaBuildService {
     pub fn new(installed_jdks: fn() -> Vec<PathBuf>) -> Self {
@@ -95,6 +99,17 @@ impl JavaBuildService {
         cancel: &CancellationToken,
         on_event: &(dyn Fn(BuildEvent) + Sync),
         messages: &mut Vec<BuildMessage>,
+    ) -> IdeResult<IncrementalOutcome> {
+        self.compile_with_logs(set, cancel, on_event, messages, &HashMap::new())
+    }
+
+    fn compile_with_logs(
+        &self,
+        set: &IncrementalSet<'_>,
+        cancel: &CancellationToken,
+        on_event: &(dyn Fn(BuildEvent) + Sync),
+        messages: &mut Vec<BuildMessage>,
+        logs: &ApiLogs<'_>,
     ) -> IdeResult<IncrementalOutcome> {
         let started = Instant::now();
         let (mut javac_time, mut rounds) = (Duration::ZERO, 0);
@@ -137,8 +152,10 @@ impl JavaBuildService {
         let mut upstream_names = BTreeSet::new();
         let mut upstream_all = false;
         for (entry, up_state_file) in &set.upstream_states {
-            let state = incremental::ApiLog::load(up_state_file);
-            let generation = state.as_ref().map_or(0, |s| s.generation);
+            let local = OnceLock::new();
+            let log = logs.get(up_state_file.as_path()).unwrap_or(&local);
+            let state = log.get_or_init(|| incremental::ApiLog::load(up_state_file)).as_ref();
+            let generation = state.map_or(0, |s| s.generation);
             upstream.insert(entry.clone(), generation);
             let recorded = previous.as_ref().and_then(|p| p.upstream.get(entry)).copied();
             if recorded == Some(generation) {
@@ -714,6 +731,7 @@ impl Reactor<'_> {
 /// One source set to compile, and where its reactor's build keeps its state.
 #[derive(Clone, Copy)]
 struct SetBuild<'a> {
+    logs: &'a ApiLogs<'a>,
     top: Reactor<'a>,
     dir: &'a Path,
     project: &'a ProjectModel,
@@ -1234,6 +1252,17 @@ impl JavaBuild<'_> {
         cancel: &CancellationToken,
         on_event: &(dyn Fn(BuildEvent) + Sync),
     ) -> IdeResult<Built> {
+        self.build_outer(target, kind, cancel, on_event, &mut Nesting::default())
+    }
+
+    fn build_outer(
+        &self,
+        target: Target,
+        kind: BuildKind,
+        cancel: &CancellationToken,
+        on_event: &(dyn Fn(BuildEvent) + Sync),
+        nest: &mut Nesting,
+    ) -> IdeResult<Built> {
         // Recursive builds can take reactor locks in either order. Enter a linked workspace
         // once at the outer build so concurrent launches cannot hold opposing reactor locks.
         let workspace = self
@@ -1269,7 +1298,10 @@ impl JavaBuild<'_> {
         } else {
             None
         };
-        self.build_in(target, kind, cancel, on_event, &mut Nesting::default())
+        if let Some(built) = nest.launches.take_result(cancel)? {
+            return Ok(built);
+        }
+        self.build_in(target, kind, cancel, on_event, nest)
     }
 
     /// [`Self::build`] from inside the builds of the reactors in `nest.building`, which wait for
@@ -1386,6 +1418,11 @@ impl JavaBuild<'_> {
                 }
                 let (linked, kept) = self.linked_workspace(top, &skip, nest);
                 let guard = lock.lock().unwrap();
+                if nest.building.is_empty()
+                    && let Some(built) = nest.launches.take_result(cancel)?
+                {
+                    return Ok(built);
+                }
                 let (Some(reactor_model), fresh) =
                     self.prepared_cached(top, &dir, kind, cancel, &nested, &linked, Some(target), nest)?
                 else {
@@ -1408,13 +1445,21 @@ impl JavaBuild<'_> {
             if let Target::File(file) = target {
                 force.insert(file.to_path_buf());
             }
-            let projects = match select(target, &reactor_model) {
+            let mut projects = match select(target, &reactor_model) {
                 Ok((projects, launch)) => {
                     class_path.extend(launch);
                     projects
                 }
                 Err(reason) => return Ok(Built::Unsupported(reason)),
             };
+            if nest.building.is_empty() {
+                nest.launches.join(
+                    &self.service.launches,
+                    &reactor_model,
+                    &mut projects,
+                    self.ignored_maven_compile_goals,
+                );
+            }
             for project in self.workspace_artifacts(top, &projects) {
                 let module = subdir(self.root, &project.dir);
                 let name = module.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -1492,7 +1537,6 @@ impl JavaBuild<'_> {
                 return Ok(Built::Unsupported(reason));
             }
             // The linked projects of one reactor share the projects they depend on.
-            let mut projects = projects;
             projects.retain(|(project, test)| !nest.is_compiled(&top.key(), &reactor_model, &project.dir, *test, kind));
             if kind == BuildKind::Rebuild {
                 for (project, test) in &projects {
@@ -1541,6 +1585,9 @@ impl JavaBuild<'_> {
             }
             if upstream_failure.is_none() {
                 nest.record_compiled(top.key(), &reactor_model, &projects, kind);
+                if nest.building.is_empty() {
+                    nest.launches.finish(&mut written_classes);
+                }
             }
         }
         Ok(Built::Done(LaunchOutputs { class_paths: class_path, failure: upstream_failure, messages, written_classes }))
@@ -2259,13 +2306,16 @@ impl JavaBuild<'_> {
     ) -> IdeResult<bool> {
         let total = projects.len();
         let workers = workers.min(total);
+        // The DAG releases dependents only after their producer finishes. Load its log lazily
+        // once for all consumers, never across builds or between linked reactors.
+        let logs: ApiLogs = outputs.values().map(|p| (p.as_path(), OnceLock::new())).collect();
         if workers <= 1 {
             for (i, (project, tests)) in projects.iter().enumerate() {
                 on_event(BuildEvent::Progress {
                     message: format!("Compiling {}", project.artifact_id),
                     fraction: Some(i as f32 / total.max(1) as f32),
                 });
-                let set = SetBuild { top, dir, project, test: *tests, outputs, force };
+                let set = SetBuild { logs: &logs, top, dir, project, test: *tests, outputs, force };
                 if self.compile_set(&set, cancel, on_event, messages, written_classes)? {
                     return Ok(true);
                 }
@@ -2324,7 +2374,7 @@ impl JavaBuild<'_> {
                             message: format!("Compiling {}", project.artifact_id),
                             fraction: Some(fraction),
                         });
-                        let set = SetBuild { top, dir, project, test: tests, outputs, force };
+                        let set = SetBuild { logs: &logs, top, dir, project, test: tests, outputs, force };
                         let mut local_messages = Vec::new();
                         let mut local_written = Vec::new();
                         let outcome = self.compile_set(&set, cancel, on_event, &mut local_messages, &mut local_written);
@@ -2380,7 +2430,7 @@ impl JavaBuild<'_> {
         messages: &mut Vec<BuildMessage>,
         written_classes: &mut Vec<PathBuf>,
     ) -> IdeResult<bool> {
-        let SetBuild { top, dir, project, test, outputs, force } = *build;
+        let SetBuild { logs, top, dir, project, test, outputs, force } = *build;
         let set = project.set(test);
         if set.compiler.as_ref().is_some_and(|c| c.skip == Some(true)) || set.compiler.is_none() {
             return Ok(false);
@@ -2432,7 +2482,7 @@ impl JavaBuild<'_> {
             jar: self.jar,
             clean: false,
         };
-        let outcome = self.service.compile_incremental(&incremental_set, cancel, on_event, messages)?;
+        let outcome = self.service.compile_with_logs(&incremental_set, cancel, on_event, messages, logs)?;
         if outcome.compiled_files > 0 {
             self.release_overwritten_resources(dir, project, test)?;
         }
@@ -2471,6 +2521,7 @@ impl JavaBuild<'_> {
 /// What one outer build shares with the builds of linked reactors inside it.
 #[derive(Default)]
 struct Nesting {
+    launches: launches::Batch,
     /// The reactors whose builds wait for the current one (their keys).
     building: Vec<String>,
     /// The linked modules built so far, with whether their tests were.

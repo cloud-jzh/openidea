@@ -456,7 +456,12 @@ impl ServiceBuild<'_> {
             Target::Launch { module, .. } | Target::Module(module) | Target::File(module) => module,
             Target::Project => self.root,
         };
-        let Some(built) = self.with(module, |build| build.build(target, kind, cancel, on_event)) else {
+        let Some(built) = self.with(module, |build| match (target, kind) {
+            (Target::Launch { module, test: false, include_provided }, compile::BuildKind::Build) => {
+                build.build_application(module, include_provided, self.settings, cancel, on_event)
+            }
+            _ => build.build(target, kind, cancel, on_event),
+        }) else {
             return Ok(None);
         };
         match built {

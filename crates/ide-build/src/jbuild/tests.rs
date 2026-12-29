@@ -1210,6 +1210,83 @@ fn refreshes_maven_resources_without_a_newer_timestamp() {
 }
 
 #[test]
+fn concurrent_application_launches_check_shared_dependencies_once() {
+    let modules = ["app", "second", "third", "fourth"];
+    let pom = ROOT_POM.replace("<module>app</module>", &modules.map(|m| format!("<module>{m}</module>")).join(""));
+    let Some(f) = Fixture::new(&[
+        ("pom.xml", &pom),
+        ("second/pom.xml", &APP_POM.replace(">app<", ">second<")),
+        ("third/pom.xml", &APP_POM.replace(">app<", ">third<")),
+        ("fourth/pom.xml", &APP_POM.replace(">app<", ">fourth<")),
+        ("lib/src/main/java/l/L.java", "package l; public class L { public int value() { return 1; } }"),
+    ]) else {
+        return;
+    };
+    for module in modules {
+        f.write(&format!("{module}/src/main/java/A.java"), "class A { int x = new l.L().value(); }");
+    }
+    let launch = |broken: Option<&str>| {
+        f.events.lock().unwrap().clear();
+        let start = std::sync::Barrier::new(modules.len());
+        let now = Instant::now();
+        std::thread::scope(|s| {
+            for module in modules {
+                let (start, f) = (&start, &f);
+                s.spawn(move || {
+                    let dir = f.root.join(module);
+                    let registered = std::sync::atomic::AtomicBool::new(false);
+                    let events = |event| {
+                        if matches!(event, BuildEvent::Started { .. })
+                            && !registered.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            start.wait();
+                        }
+                        f.events.lock().unwrap().push(event);
+                    };
+                    let Built::Done(out) = f
+                        .java_build(&[])
+                        .build_application(&dir, false, &Default::default(), &CancellationToken::new(), &events)
+                        .unwrap()
+                    else {
+                        panic!("expected an IDE build")
+                    };
+                    if Some(module) == broken {
+                        assert!(out.failure.is_some());
+                        return;
+                    }
+                    assert_eq!(out.failure, None, "{:?}", out.messages);
+                    assert_eq!(out.class_paths, [dir.join("target/classes"), f.out("t.lib/classes")]);
+                    assert!(out.written_classes.iter().all(|p| out.class_paths.iter().any(|d| p.starts_with(d))));
+                    assert!(out.class_paths[0].join("A.class").is_file());
+                });
+            }
+        });
+        let count = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, BuildEvent::Progress { message, .. } if message == "Compiling lib"))
+            .count();
+        eprintln!("four launches: {:?}, lib checks: {count}", now.elapsed());
+        count
+    };
+    let cold = launch(None);
+    let warm = launch(None);
+    assert!(f.steps().is_empty());
+    f.write("lib/src/main/java/l/L.java", "package l; public class L { public int value() { return 22; } }");
+    fs::remove_file(f.out("t.third/classes/A.class")).unwrap();
+    let changed = launch(None);
+    let steps = f.steps();
+    assert_eq!(steps, ["javac lib (main, 1 file)", "javac third (main, 1 file)"]);
+    assert_eq!([cold, warm, changed], [1, 1, 1]);
+    f.write("second/src/main/java/A.java", "class A { int x = false; }");
+    launch(Some("second"));
+    f.write("second/src/main/java/A.java", "class A { int x = 2; }");
+    assert_eq!(launch(None), 1);
+}
+
+#[test]
 fn builds_maven_modules_with_javac_and_only_what_changed() {
     let Some(f) = Fixture::new(&[
         (
